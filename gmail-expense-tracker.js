@@ -51,30 +51,84 @@ function getLastExtractedDate() {
   return Utilities.formatDate(maxDate, Session.getScriptTimeZone(), "yyyy/MM/dd");
 }
 
+function getLastExtractedDateObj() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName("Expenses");
+  if (!sheet) {
+    throw new Error("Sheet named 'Expenses' not found.");
+  }
+
+  const data = sheet.getDataRange().getValues();
+  if (data.length <= 1) {
+    return new Date("2026/04/01 00:00:00");
+  }
+
+  let maxDate = new Date(0);
+  for (let r = 1; r < data.length; r++) {
+    const cellDate = new Date(data[r][0]);
+    if (!isNaN(cellDate.getTime()) && cellDate > maxDate) {
+      maxDate = cellDate;
+    }
+  }
+  return maxDate;
+}
+
+function fetchAllMatchingThreads(query) {
+  const batchSize = 500; // GmailApp.search max is 500
+  let start = 0;
+  let allThreads = [];
+
+  while (true) {
+    const batch = GmailApp.search(query, start, batchSize);
+    if (!batch || batch.length === 0) break;
+
+    allThreads = allThreads.concat(batch);
+    if (batch.length < batchSize) break;
+
+    start += batchSize;
+  }
+
+  return allThreads;
+}
+
 function fetchAllEmailsRaw() {
   const ui = getUiSafe();
   const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName("Expenses");
   if (!sheet) { ui && ui.alert("Error: 'Expenses' sheet not found."); return; }
 
-  const startDateStr = getLastExtractedDate(); 
-  let tomorrow = new Date(); tomorrow.setDate(tomorrow.getDate() + 1);
-  const endDateStr = Utilities.formatDate(tomorrow, Session.getScriptTimeZone(), "yyyy/MM/dd");
-  
-  const gmailSearchQuery = `("debited" OR "credited" OR "Transaction alert" OR "SIP Auto Payment" OR "Buy order placed" OR "SmartPay" OR "Amazon Pay" OR "ATM withdrawal") -("reminder" OR "due") after:${startDateStr.replace(/\//g, '-')} before:${endDateStr.replace(/\//g, '-')}`;
-  const threads = GmailApp.search(gmailSearchQuery, 0, 500); 
+  // 1. Check the latest logged date first
+  const lastDateObj = getLastExtractedDateObj();
+  const startDateStr = Utilities.formatDate(lastDateObj, Session.getScriptTimeZone(), "yyyy/MM/dd");
 
-  if (threads.length === 0) { ui && ui.alert("No new transactions found."); return; }
+  const tomorrow = new Date();
+  tomorrow.setDate(tomorrow.getDate() + 1);
+  const endDateStr = Utilities.formatDate(tomorrow, Session.getScriptTimeZone(), "yyyy/MM/dd");
+
+  // 2. Search from that date onward
+  const gmailSearchQuery = `("debited" OR "credited" OR "Transaction alert" OR "SIP Auto Payment" OR "Buy order placed" OR "SmartPay" OR "Amazon Pay" OR "ATM withdrawal") -("reminder" OR "due") after:${startDateStr.replace(/\//g, '-')} before:${endDateStr.replace(/\//g, '-')}`;
+  const threads = fetchAllMatchingThreads(gmailSearchQuery);
+
+  if (!threads || threads.length === 0) { ui && ui.alert("No new transactions found."); return; }
+
+  // 3. Reverse so we process oldest-to-newest (chronological after last date)
+  const chronologicalThreads = threads.slice().reverse();
 
   let rowsAddedCount = 0;
-  for (const thread of threads) {
-    for (const msg of thread.getMessages()) {
-      let data = parseEmailMessage(msg);
-      // Only process if we found a valid amount
+  for (const thread of chronologicalThreads) {
+    const messages = thread.getMessages().slice().reverse();
+    for (const msg of messages) {
+      // Skip messages on or before the last logged timestamp
+      if (msg.getDate().getTime() <= lastDateObj.getTime()) {
+        continue;
+      }
+
+      const data = parseEmailMessage(msg);
       if (data && data.amount !== "0.00") {
         if (processAndLogExpense(sheet, msg, data)) rowsAddedCount++;
       }
     }
   }
+
   sortExpensesByDate();
   const msgText = "Done! Fetched " + rowsAddedCount + " records.";
   ui ? ui.alert(msgText) : console.log(msgText);
@@ -84,53 +138,48 @@ function parseEmailMessage(msg) {
   let fullBody = (msg.getBody() || "").replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
   let lowerBody = fullBody.toLowerCase();
   let lowerSub = (msg.getSubject() || "").toLowerCase();
-  
+
+  if (shouldIgnoreEmail(msg.getSubject(), fullBody)) {
+    return null;
+  }
+
   // Initialize result object
-  let result = { 
-    amount: "0.00", 
-    merchant: "Unknown", 
-    txnDate: "", 
-    paymentMode: "Bank Account", 
-    columnType: "Expense", 
-    sourceBank: "Unknown Bank" 
+  let result = {
+    amount: "0.00",
+    merchant: "Unknown",
+    txnDate: "",
+    paymentMode: "Bank Account",
+    columnType: "Expense",
+    sourceBank: "Unknown Bank"
   };
 
   let parsedSuccessfully = false;
 
   // --- TEMPLATES ---
-// HDFC Debit Card - ATM Withdrawal
-if (lowerBody.includes("atm withdrawal")) {
-  let amtM = fullBody.match(
-    /ATM\s+withdrawal\s+for\s+Rs\.?\s*([\d,]+(?:\.\d{1,2})?)/i
-  );
+  // HDFC Debit Card - ATM Withdrawal
+  if (lowerBody.includes("atm withdrawal")) {
+    let amtM = fullBody.match(
+      /ATM\s+withdrawal\s+for\s+Rs\.?\s*([\d,]+(?:\.\d{1,2})?)/i
+    );
 
-  let merM = fullBody.match(
-    /\bin\s+(.+?)\s+at\s+(.+?)\s+on\s+/i
-  );
+    let merM = fullBody.match(
+      /\bin\s+(.+?)\s+at\s+(.+?)\s+on\s+/i
+    );
 
-  let datM = fullBody.match(
-    /\bon\s+(\d{2}-\d{2}-\d{4})\s+(\d{2}:\d{2}:\d{2})/i
-  );
+    let datM = fullBody.match(
+      /\bon\s+(\d{2}-\d{2}-\d{4})\s+(\d{2}:\d{2}:\d{2})/i
+    );
 
-  result.amount = amtM ? amtM[1] : "0.00";
+    result.amount = amtM ? amtM[1] : "0.00";
+    result.merchant = merM ? merM[2].trim() : "ATM Withdrawal";
+    result.txnDate = datM ? datM[1] + " " + datM[2] : "";
+    result.paymentMode = "ATM";
+    result.columnType = "Expense";
+    result.sourceBank = "HDFC Bank";
 
-  if (merM) {
-    result.merchant = merM[2].trim();
-  } else {
-    result.merchant = "ATM Withdrawal";
+    parsedSuccessfully = true;
   }
-
-  result.txnDate = datM
-    ? datM[1] + " " + datM[2]
-    : "";
-
-  result.paymentMode = "ATM";
-  result.columnType = "Expense";
-  result.sourceBank = "HDFC Bank";
-
-  parsedSuccessfully = true;
-}
-else if (fullBody.includes("towards VPA")) {
+  else if (fullBody.includes("towards VPA")) {
     let amtM = fullBody.match(/Rs\.\s*([\d,]+\.\d{2})/i);
     let datM = fullBody.match(/on\s+(\d{2}-\d{2}-\d{2,4})/);
     let bracketM = fullBody.match(/towards VPA\s+[^\s]+\s+\((.*?)\)/i);
@@ -234,22 +283,50 @@ else if (fullBody.includes("towards VPA")) {
   // Fallback Engine
   if (!parsedSuccessfully) {
     result.merchant = extractMerchant(fullBody, msg.getSubject());
-    let amtM = fullBody.match(/(?:Rs\.|INR|₹)\s*([\d,]+\.\d{2})/i) || fullBody.match(/(?:Rs\.|INR|₹)\s*([\d,]+)/i) || msg.getSubject().match(/(?:₹|Rs\.|INR)\s*([\d,]+)/i);
+    let amtM =
+      fullBody.match(/(?:credited|debited|amount)[^0-9₹]*(?:Rs\.?|INR|₹)\s*([\d,]+(?:\.\d{1,2})?)/i) ||
+      fullBody.match(/(?:Rs\.?|INR|₹)\s*([\d,]+(?:\.\d{1,2})?)/i) ||
+      msg.getSubject().match(/(?:₹|Rs\.?|INR)\s*([\d,]+(?:\.\d{1,2})?)/i);
     if (amtM) result.amount = amtM[1];
-    
+
     let dateM = fullBody.match(/on\s+\*?(\d{1,2}\s+[A-Za-z]{3},\s*\d{4})/i) || fullBody.match(/on\s+(\d{2}-\d{2}-\d{2,4})/);
     if (dateM) result.txnDate = dateM[1];
-    
+
     if (lowerBody.includes("credited") || lowerBody.includes("received")) {
-      result.columnType = "Income"; 
+      result.columnType = "Income";
       result.paymentMode = "Inward Transfer";
     } else if (lowerBody.includes("debited") || lowerBody.includes("spent") || lowerSub.includes("payment")) {
-      result.columnType = "Expense"; 
+      result.columnType = "Expense";
       result.paymentMode = (lowerBody.includes("credit card") || lowerSub.includes("credit card")) ? "Credit Card" : (lowerBody.includes("vpa") ? "UPI" : "Bank Account");
     }
   }
 
   return result;
+}
+
+function shouldIgnoreEmail(subject, body) {
+  const s = (subject || "").toLowerCase();
+  const b = (body || "").toLowerCase();
+
+  // 1. Ignore OTP messages
+  if (s.includes("otp for") || b.includes("is the otp for")) {
+    return true;
+  }
+
+  // 2. Ignore adding money to Amazon Pay Wallet
+  if (
+    s.includes("added to your amazon pay wallet") ||
+    (b.includes("added") && b.includes("to your amazon pay wallet"))
+  ) {
+    return true;
+  }
+
+  // 3. Ignore "added a payee" alerts (not a transaction)
+  if (b.includes("successfully added a payee") || b.includes("added a payee")) {
+    return true;
+  }
+
+  return false;
 }
 
 function processAndLogExpense(sheet, msg, data) {
@@ -557,6 +634,7 @@ function sortExpensesByDate() {
 function autoCategorize(merchant, subject, columnType, sourceBank) {
   const mappings = getMappings(); 
   const m = merchant.toLowerCase();
+  const s = subject.toLowerCase();
   const bank = (sourceBank || "").toLowerCase();
 
   // TIER 1: Check Mappings Sheet (Highest Priority - keeps your manual overrides)
@@ -564,24 +642,10 @@ function autoCategorize(merchant, subject, columnType, sourceBank) {
     if (m.includes(key.toLowerCase())) return mappings[key];
   }
 
-  // TIER 2: Bank Account-Based Defaults (The new logic)
-  if (bank.includes("8910")) return "Misc";0
-  
-  if (bank.includes("3141")) return "Groceries"; // Defaulting to Groceries for now
-  
-  if (bank.includes("xx2722")) return "Shopping"; // Defaulting to Shopping for now
-  
-  if (bank.includes("xx094")) return "Food"; // Defaulting to Food for now
-  
-  if (bank.includes("xx540")) return "Travel";
-
-  let s = subject.toLowerCase();
-
-  // 1. HIGH PRIORITY OVERRIDES (Check these before anything else)
+  // 1. HIGH PRIORITY OVERRIDES & INCOME LOGIC (Must run before Bank Account defaults!)
   if (m.includes("nps") || m.includes("pran")) return "Investment";
   if (m.includes("atindra") || s.includes("self transfer")) return "Self Transfer";
 
-  // 2. INCOME LOGIC (Consolidated)
   if (columnType === "Income") {
     if (m.includes("dividend") || m.includes("interest") || m.includes("int.pd")) {
       return "Investment";
@@ -589,7 +653,14 @@ function autoCategorize(merchant, subject, columnType, sourceBank) {
     return "Inward Income";
   }
 
-  // 2. Functional Categories
+  // TIER 2: Bank Account-Based Defaults
+  if (bank.includes("8910")) return "Misc";
+  if (bank.includes("3141")) return "Groceries";
+  if (bank.includes("xx2722")) return "Shopping";
+  if (bank.includes("xx094")) return "Food";
+  if (bank.includes("xx540")) return "Travel";
+
+  // TIER 3: Functional Categories
   if (m.includes("pharmeasy") || m.includes("apollo") || m.includes("1mg") || 
       m.includes("medical") || m.includes("pharmacy") || m.includes("hospital") || m.includes("bima")) {
     return "Health";
@@ -605,7 +676,8 @@ function autoCategorize(merchant, subject, columnType, sourceBank) {
       m.includes("electricity") || m.includes("cesc") || m.includes("wbseb") || 
       m.includes("broadband") || m.includes("recharge") || m.includes("southern power") || 
       m.includes("telangana") || m.includes("smartpay") || 
-      m.includes("athkur srilatha") || m.includes("mukteshwari b")) {
+      m.includes("athkur srilatha") || m.includes("mukteshwari b") ||
+      m.includes("shiva sai residency")) {
     return "Utility";
   }
 
@@ -634,13 +706,13 @@ function autoCategorize(merchant, subject, columnType, sourceBank) {
     return "Shopping";
   }
 
-  // 1. FILTER OUT NOISE
+  // FILTER OUT NOISE
   if (s.includes("no-reply") || s.includes("add to contact") || s.includes("marketing") || s.includes("failed") 
       || s.includes("sorry") || s.includes("upcoming sip") || s.includes("surprise") || s.includes("wallet points") 
       || s.includes("cashback")
       || s.includes("reminder") 
       || s.includes("due tomorrow") 
-      || s.includes("bill payment is due")) { // Added specific rules for reminders
+      || s.includes("bill payment is due")) {
     return "IGNORE";
   }
 
