@@ -1,18 +1,16 @@
 const ALLOWED_CATEGORIES = "Travel, Shopping, Entertainment, Utility, Groceries, Investment, Food, Self Transfer, Health, Misc";
 
-//  SCHEDULAR
+// SCHEDULER
 function runAutomatedExpenseWorkflow() {
   // 1. Fetch and process emails
-  // Note: We modified fetchAllEmailsRaw to be UI-safe
-  fetchAllEmailsRaw(); 
-  
-  // 2. Clean duplicates automatically
-  // Note: You must ensure clearSheetDuplicates is also UI-safe!
-  //clearSheetDuplicates();
-  
+  fetchAllEmailsRaw();
+
+  // 2. Clean duplicates automatically (ensure UI-safe before enabling)
+  // clearSheetDuplicates();
+
   // 3. Ensure everything is sorted
   sortExpensesByDate();
-  
+
   console.log("Automated workflow completed successfully.");
 }
 
@@ -22,33 +20,6 @@ function getUiSafe() {
   } catch (e) {
     return null; // Return null if running in background
   }
-}
-
-
-function getLastExtractedDate() {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const sheet = ss.getSheetByName("Expenses");
-  
-  // Safety check: Does the sheet exist?
-  if (!sheet) {
-    throw new Error("Sheet named 'Expenses' not found. Please check your sheet name.");
-  }
-  
-  const data = sheet.getDataRange().getValues();
-  
-  // If sheet is empty (only header or no rows), default to a start date
-  if (data.length <= 1) return "2026/04/01"; 
-
-  let maxDate = new Date(0); 
-  for (let r = 1; r < data.length; r++) {
-    // Ensure Column A contains a valid date
-    let cellDate = new Date(data[r][0]);
-    if (!isNaN(cellDate.getTime()) && cellDate > maxDate) {
-      maxDate = cellDate;
-    }
-  }
-  
-  return Utilities.formatDate(maxDate, Session.getScriptTimeZone(), "yyyy/MM/dd");
 }
 
 function getLastExtractedDateObj() {
@@ -94,7 +65,10 @@ function fetchAllMatchingThreads(query) {
 function fetchAllEmailsRaw() {
   const ui = getUiSafe();
   const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName("Expenses");
-  if (!sheet) { ui && ui.alert("Error: 'Expenses' sheet not found."); return; }
+  if (!sheet) {
+    ui && ui.alert("Error: 'Expenses' sheet not found.");
+    return;
+  }
 
   // 1. Check the latest logged date first
   const lastDateObj = getLastExtractedDateObj();
@@ -149,6 +123,8 @@ function parseEmailMessage(msg) {
     return null;
   }
 
+  const config = getConfigData();
+
   let result = {
     amount: "0.00",
     merchant: "Unknown",
@@ -161,7 +137,7 @@ function parseEmailMessage(msg) {
   let parsedSuccessfully = false;
 
   // HDFC Debit Card - ATM Withdrawal
- if (lowerBody.includes("atm withdrawal")) {
+  if (lowerBody.includes("atm withdrawal")) {
     let amtM = fullBody.match(/ATM\s+withdrawal\s+for\s+Rs\.?\s*([\d,]+(?:\.\d{1,2})?)/i);
     let merM = fullBody.match(/\bin\s+(.+?)\s+at\s+(.+?)\s+on\s+/i);
     let datM = fullBody.match(/\bon\s+(\d{2}-\d{2}-\d{4})\s+(\d{2}:\d{2}:\d{2})/i);
@@ -189,30 +165,32 @@ function parseEmailMessage(msg) {
       fullBody.match(/Payment\s*Date\s*:\s*(\d{1,2}[\/-]\d{1,2}[\/-]\d{2,4}(?:\s+\d{2}:\d{2}:\d{2})?)/i) ||
       fullBody.match(/Payment\s*Date\s*:\s*(\d{1,2}\s+[A-Za-z]+\s*,?\s*\d{4})/i);
 
+    const alias = resolveAccountAlias("HDFC_CC_MAIN", config);
     result.amount = amtM ? amtM[1] : "0.00";
     result.merchant = merM ? merM[1].trim() : "SmartPay Bill";
     result.txnDate = datM ? datM[1].trim() : "";
     result.paymentMode = "Credit Card";
     result.columnType = "Expense";
-    result.sourceBank = "HDFC Bank (Card 8554)";
+    result.sourceBank = formatSourceBank("HDFC Bank", alias, config);
     parsedSuccessfully = true;
   }
-  // ICICI Credit Card: "has been used for a transaction of INR X on Mon DD, YYYY at HH:MM:SS. Info: <merchant>"
+  // ICICI Credit Card
   else if (lowerBody.includes("icici bank credit card") && lowerBody.includes("has been used for a transaction")) {
     let amtM = fullBody.match(/transaction\s+of\s+(?:INR|Rs\.?|₹)\s*([\d,]+(?:\.\d{1,2})?)/i);
     let datM = fullBody.match(/\bon\s+([A-Za-z]{3}\s+\d{1,2},\s*\d{4})\s+at\s+(\d{2}:\d{2}:\d{2})/i);
     let infoM = fullBody.match(/\bInfo\s*:\s*(.+?)(?=\.\s*(?:The|Available|Please|Note)\b|\.$|$)/i);
     let cardM = fullBody.match(/Credit\s+Card\s+([X\d]{3,6})/i);
+    const alias = cardM ? resolveAccountAlias(cardM[1], config) : "";
 
     result.amount = amtM ? amtM[1] : "0.00";
     result.merchant = infoM ? infoM[1].trim() : "ICICI Credit Card Txn";
     result.txnDate = datM ? datM[1] + " " + datM[2] : "";
     result.paymentMode = "Credit Card";
     result.columnType = "Expense";
-    result.sourceBank = "ICICI Bank" + (cardM ? " (Card " + cardM[1] + ")" : "");
+    result.sourceBank = formatSourceBank("ICICI Bank", alias, config);
     parsedSuccessfully = true;
   }
-  // ICICI Prepaid Card: "has been done using your ICICI Bank INR Prepaid Card XX0945 at KPN FF 2013 Attapur on 16-Dec-2026"
+  // ICICI Prepaid Card
   else if (lowerBody.includes("icici bank") && lowerBody.includes("prepaid card") && lowerBody.includes("has been done")) {
     let amtM = fullBody.match(/transaction\s+of\s+(?:INR|Rs\.?|₹)\s*([\d,]+(?:\.\d{1,2})?)/i);
     let merM =
@@ -222,16 +200,19 @@ function parseEmailMessage(msg) {
       fullBody.match(/\bon\s+(\d{1,2}-[A-Za-z]{3}-\d{2,4}(?:\s+\d{2}:\d{2}:\d{2})?)/i) ||
       fullBody.match(/\bon\s+(\d{1,2}[\/-]\d{1,2}[\/-]\d{2,4}(?:\s+\d{2}:\d{2}:\d{2})?)/i);
     let cardM = fullBody.match(/Prepaid\s+Card\s+([X\d]{3,6})/i);
+    const alias =
+      (cardM && resolveAccountAlias(cardM[1], config)) ||
+      resolveAccountAlias("ICICI_PREPAID", config);
 
     result.amount = amtM ? amtM[1] : "0.00";
     result.merchant = merM ? merM[1].trim() : "ICICI Prepaid Card Txn";
     result.txnDate = datM ? datM[1].trim() : "";
     result.paymentMode = "Prepaid Card";
     result.columnType = "Expense";
-    result.sourceBank = "ICICI Bank" + (cardM ? " (Card " + cardM[1].replace(/^[X]+/i, "") + ")" : " (Card 0945)");
+    result.sourceBank = formatSourceBank("ICICI Bank", alias, config);
     parsedSuccessfully = true;
   }
-  // HDFC NACH / UMRN auto-debits: "Rs.X has been debited from HDFC Bank Account Number ... towards INDIAN CLEARING CORP/... with UMRN ... on 01-Dec-2026"
+  // HDFC NACH / UMRN auto-debits
   else if (lowerBody.includes("has been debited") && (lowerBody.includes("umrn") || lowerBody.includes("nach") || lowerBody.includes("indian clearing"))) {
     let amtM =
       fullBody.match(/^(?:Rs\.?|INR|₹)\s*([\d,]+(?:\.\d{1,2})?)\s+has\s+been\s+debited/i) ||
@@ -243,32 +224,44 @@ function parseEmailMessage(msg) {
       fullBody.match(/\bon\s+(\d{1,2}-[A-Za-z]{3}-\d{2,4}(?:\s+\d{2}:\d{2}:\d{2})?)/i) ||
       fullBody.match(/\bon\s+(\d{1,2}[\/-]\d{1,2}[\/-]\d{2,4})/i);
     let acctM = fullBody.match(/Account\s+(?:Number|ending)\s+([Xx\*]*\d{3,6})/i);
+    const alias = acctM ? resolveAccountAlias(acctM[1], config) : "";
 
     result.amount = amtM ? amtM[1] : "0.00";
     result.merchant = merM ? merM[1].trim() : (lowerBody.includes("indian clearing") ? "INDIAN CLEARING CORP" : "NACH Auto Debit");
     result.txnDate = datM ? datM[1].trim() : "";
     result.paymentMode = "Auto-Debit";
     result.columnType = "Expense";
-    result.sourceBank = "HDFC Bank" + (acctM ? " (a/c " + acctM[1] + ")" : "");
+    result.sourceBank = formatSourceBank("HDFC Bank", alias, config);
     parsedSuccessfully = true;
   }
-  // Kotak UPI debits: "Rs.X has been successfully debited from your Kotak Bank Account ending 2722 on DD-MM-YY to <MERCHANT> under UPI Reference Number (RRN) ..."
-  else if (lowerBody.includes("kotak bank account") && lowerBody.includes("successfully debited")) {
+  // Kotak UPI debits
+  else if (
+    (lowerBody.includes("kotak bank account") && lowerBody.includes("successfully debited")) ||
+    (sender.toLowerCase().includes("kotak.bank.in") && /debit/i.test(subject + " " + fullBody))
+  ) {
     let amtM =
-      fullBody.match(/^(?:Rs\.?|INR|₹)\s*([\d,]+(?:\.\d{1,2})?)\s+has\s+been\s+successfully\s+debited/i) ||
-      fullBody.match(/successfully\s+debited[^0-9₹]*(?:Rs\.?|INR|₹)\s*([\d,]+(?:\.\d{1,2})?)/i);
+      fullBody.match(/(?:Rs\.?|INR|₹)\s*([\d,]+(?:\.\d{1,2})?)\s+has\s+been\s+successfully\s+debited/i) ||
+      fullBody.match(/successfully\s+debited[^0-9₹]*(?:Rs\.?|INR|₹)\s*([\d,]+(?:\.\d{1,2})?)/i) ||
+      fullBody.match(/(?:Rs\.?|INR|₹)\s*([\d,]+(?:\.\d{1,2})?)/i);
     let merM =
       fullBody.match(/\bto\s+(.+?)\s+under\s+UPI\s+Reference/i) ||
       fullBody.match(/\bto\s+(.+?)\s+under\s+UPI/i);
     let datM = fullBody.match(/\bon\s+(\d{1,2}-\d{1,2}-\d{2,4}(?:\s+\d{2}:\d{2}:\d{2})?)/i);
-    let acctM = fullBody.match(/Account\s+ending\s+([Xx\*]*\d{3,6})/i);
+    let acctM = fullBody.match(/Account\s+(?:Number|ending)\s+([Xx\*]*\d{3,6})/i);
+
+    let rawDate = datM ? datM[1].trim() : "";
+    rawDate = rawDate.replace(/^(\d{1,2}-\d{1,2}-)(\d{2})(\b|$)/, (_, prefix, yy, tail) => `${prefix}20${yy}${tail}`);
+
+    const alias =
+      (acctM && resolveAccountAlias(acctM[1], config)) ||
+      resolveAccountAlias("KOTAK_SAVINGS", config);
 
     result.amount = amtM ? amtM[1] : "0.00";
     result.merchant = merM ? merM[1].trim() : "Kotak UPI Debit";
-    result.txnDate = datM ? datM[1].trim() : "";
+    result.txnDate = rawDate;
     result.paymentMode = "UPI";
     result.columnType = "Expense";
-    result.sourceBank = "Kotak Bank" + (acctM ? " (a/c " + acctM[1] + ")" : " (a/c 2722)");
+    result.sourceBank = formatSourceBank("Kotak Bank", alias, config);
     parsedSuccessfully = true;
   }
   else if (fullBody.includes("towards VPA")) {
@@ -297,7 +290,7 @@ function parseEmailMessage(msg) {
     let merM = fullBody.match(/towards\s+(.*?)\./i);
     let datM = fullBody.match(/on\s+(\d{4}\/\d{2}\/\d{2})/);
     result.amount = amtM ? amtM[1] : "0.00";
-    result.merchant = merM ? merM[1].replace(/[*]/g, '').trim() : "Kotak Debit";
+    result.merchant = merM ? merM[1].replace(/[*]/g, "").trim() : "Kotak Debit";
     result.txnDate = datM ? datM[1] : "";
     result.paymentMode = "Bank Account";
     parsedSuccessfully = true;
@@ -351,6 +344,7 @@ function parseEmailMessage(msg) {
       /\bon\s+(\d{1,2}\s+[A-Za-z]{3,9},?\s*\d{2,4}(?:\s+(?:at\s+)?\d{2}:\d{2}:\d{2})?)/i
     );
     let cardM = cleanCardBody.match(/Credit\s+Card\s+ending\s+(\d{3,4})/i);
+    const alias = cardM ? resolveAccountAlias(cardM[1], config) : "";
 
     result.amount = amtM ? amtM[1] : "0.00";
     result.merchant = merM
@@ -361,22 +355,41 @@ function parseEmailMessage(msg) {
       : "";
     result.paymentMode = "Credit Card";
     result.columnType = "Expense";
-    result.sourceBank = cardM ? `HDFC Bank (Card ${cardM[1]})` : "HDFC Bank";
+    result.sourceBank = formatSourceBank("HDFC Bank", alias, config);
     parsedSuccessfully = true;
   }
   else if (lowerBody.includes("dividend")) {
-    let amtM = fullBody.match(/(?:Rs\.?|INR|₹)\s*([\d,]+(?:\.\d{1,2})?)/i);
-    let merM =
-      fullBody.match(/(?:for|by|from|in)\s+([A-Za-z0-9\s&\.\-]+?(?:\s+(?:Ltd|Limited|Fund|Corp|Corporation|Bank|India))?)(?=\s+(?:has\s+been|credited|declared|on|for\s+the\s+period)|\s*$)/i) ||
-      fullBody.match(/([A-Za-z0-9&\.\-]+(?:\s+[A-Za-z0-9&\.\-]+){0,4})\s+dividend/i);
+    let companyM =
+      fullBody.match(/\b([A-Z][A-Za-z0-9&\.\-\s]{2,60}?\s+(?:LIMITED|LTD\.?|CORPORATION|CORP\.?|BANK))\b/) ||
+      fullBody.match(/\b([A-Za-z0-9&\.\-\s]{2,50}?\s+(?:Limited|Ltd\.?|Corporation|Corp\.?|Bank))\b/i);
+
+    let amtM =
+      fullBody.match(/(?:credited|amount|dividend\s+of)[^0-9₹]*(?:Rs\.?|INR|₹)\s*([\d,]+(?:\.\d{1,2})?)/i) ||
+      fullBody.match(/(?:Rs\.?|INR|₹)\s*([\d,]+(?:\.\d{1,2})?)/i);
+
+    let datM =
+      fullBody.match(/\bDate\s*:\s*(\d{1,2}[\/-]\d{1,2}[\/-]\d{2,4}(?:\s+\d{2}:\d{2}:\d{2})?)/i) ||
+      fullBody.match(/\bon\s+(\d{1,2}[\/-]\d{1,2}[\/-]\d{2,4})/i);
+
+    let cleanCompany = companyM
+      ? companyM[1].replace(/\*/g, "").replace(/\s+/g, " ").trim()
+      : "";
+
+    let rawDate = datM ? datM[1].trim().replace(/\//g, "-") : "";
+    rawDate = rawDate.replace(/^(\d{1,2}-\d{1,2}-)(\d{2})(\b|$)/, (_, prefix, yy, tail) => `${prefix}20${yy}${tail}`);
+
     result.amount = amtM ? amtM[1] : "0.00";
-    result.merchant = merM ? merM[1].trim() : "Stock Dividend";
+    result.merchant = cleanCompany ? `Dividend by ${cleanCompany}` : "Stock Dividend";
+    result.txnDate = rawDate;
     result.paymentMode = "Bank Credit";
     result.columnType = "Income";
     result.sourceBank = "Investment Account";
     parsedSuccessfully = true;
   }
-  else if (fullBody.includes("PRAN") || fullBody.includes("NPS")) {
+  else if (
+    !(/\bcredited\b/i.test(fullBody) && /\bSender\s*:/i.test(fullBody)) &&
+    (/\bPRAN\b/.test(fullBody) || /\bNPS\b/.test(fullBody))
+  ) {
     let amtM = fullBody.match(/(?:Rs\.?|INR|₹)\s*([\d,]+(?:\.\d{1,2})?)/i);
     result.amount = amtM ? amtM[1] : "0.00";
     result.merchant = "NPS Contribution";
@@ -386,8 +399,7 @@ function parseEmailMessage(msg) {
     result.sourceBank = "NPS";
     parsedSuccessfully = true;
   }
-
-  // Amazon Pay approved payments: only refine merchant (leave bank/mode for existing logic)
+  // Amazon Pay approved payments
   else if (
     /your\s+payment\s+to\s+.+?\s+was\s+approved/i.test(fullBody) ||
     /your\s+payment\s+to\s+.+?\s+was\s+approved/i.test(subject) ||
@@ -411,36 +423,54 @@ function parseEmailMessage(msg) {
     result.txnDate = datM ? datM[1].replace(/,/g, "").replace(/\s+(?:AM|PM)\s*IST/i, "").trim() : "";
     parsedSuccessfully = true;
   }
-  // HDFC UPI credits: "Rs. 3000.00 is successfully credited to your account **8910 by VPA ... PRANAB KUMAR SARKAR on 15-01-26."
+  // HDFC UPI credits
   else if (/\bhdfc\b/i.test(fullBody) && /\bcredited\b/i.test(fullBody) && /\bvpa\b/i.test(fullBody)) {
     let amtM = fullBody.match(/(?:Rs\.?|INR|₹)\s*([\d,]+(?:\.\d{1,2})?)/i);
+    let senderM = fullBody.match(/\bSender\s*:\s*([^(•|\n]+?)(?=\s*\(|\s*•|\n|$)/i);
+    let dateFieldM = fullBody.match(/\bDate\s*:\s*(\d{1,2}-\d{1,2}-\d{2,4}(?:\s+\d{2}:\d{2}:\d{2})?)/i);
     let merM = fullBody.match(
       /\bby\s+VPA\s+\S+\s+(.+?)\s+on\s+(\d{2}-\d{2}-\d{2,4})/i
     );
-    let acctM = fullBody.match(/account\s+\*{0,2}([Xx\*]*\d{3,6})/i);
+    let acctM = fullBody.match(/account\s+(?:ending\s+in\s+)?\*{0,2}([Xx\*]*\d{3,6})/i);
+    const alias = acctM ? resolveAccountAlias(acctM[1], config) : "";
+
+    let rawDate = dateFieldM
+      ? dateFieldM[1].trim()
+      : (merM ? merM[2] : (fullBody.match(/\bon\s+(\d{1,2}-\d{1,2}-\d{2,4})/i)?.[1] || ""));
+    rawDate = rawDate.replace(/^(\d{1,2}-\d{1,2}-)(\d{2})(\b|$)/, (_, prefix, yy, tail) => `${prefix}20${yy}${tail}`);
+
+    let merchantName = senderM
+      ? senderM[1].trim()
+      : (merM ? merM[1].replace(/[*•|]/g, " ").replace(/\s+/g, " ").trim() : "UPI Credit");
 
     result.amount = amtM ? amtM[1] : "0.00";
-    result.merchant = merM ? merM[1].replace(/[*•|]/g, " ").replace(/\s+/g, " ").trim() : "UPI Credit";
-    result.txnDate = merM ? merM[2] : (fullBody.match(/\bon\s+(\d{2}-\d{2}-\d{2,4})/i)?.[1] || "");
+    result.merchant = merchantName;
+    result.txnDate = rawDate;
     result.paymentMode = "UPI";
     result.columnType = "Income";
-    result.sourceBank = acctM ? `HDFC Bank (a/c ${acctM[1]})` : "HDFC Bank";
+    result.sourceBank = formatSourceBank("HDFC Bank", alias, config);
     parsedSuccessfully = true;
   }
-  // HDFC UPI VPA debits: logged as Income per your rule
+  // HDFC UPI VPA debits
   else if (/\bhdfc\b/i.test(fullBody) && /\bdebited\b/i.test(fullBody) && /\bvpa\b/i.test(fullBody)) {
     let amtM = fullBody.match(/(?:Rs\.?|INR|₹)\s*([\d,]+(?:\.\d{1,2})?)/i);
+    let vpaM = fullBody.match(/\bto\s+VPA\s+(\S+)/i);
     let merM = fullBody.match(
-      /\bto\s+VPA\s+\S+\s+(.+?)\s+on\s+(\d{2}-\d{2}-\d{2,4})/i
+      /\bto\s+VPA\s+\S+\s+(.+?)\s+on\s+\d{2}-\d{2}-\d{2,4}/i
     );
     let acctM = fullBody.match(/account\s+\*{0,2}([Xx\*]*\d{3,6})/i);
+    const alias = acctM ? resolveAccountAlias(acctM[1], config) : "";
 
+    let cleanMerchant = merM
+      ? merM[1].replace(/[*•|]/g, " ").replace(/\s+/g, " ").replace(/\s+on$/i, "").trim()
+      : "UPI Debit";
+
+    result.merchant = vpaM ? `${cleanMerchant} (${vpaM[1].toLowerCase()})` : cleanMerchant;
     result.amount = amtM ? amtM[1] : "0.00";
-    result.merchant = merM ? merM[1].replace(/[*•|]/g, " ").replace(/\s+/g, " ").trim() : "UPI Debit";
-    result.txnDate = merM ? merM[2] : (fullBody.match(/\bon\s+(\d{2}-\d{2}-\d{2,4})/i)?.[1] || "");
+    result.txnDate = fullBody.match(/\bon\s+(\d{2}-\d{2}-\d{2,4})/i)?.[1] || "";
     result.paymentMode = "UPI";
-    result.columnType = "Income";
-    result.sourceBank = acctM ? `HDFC Bank (a/c ${acctM[1]})` : "HDFC Bank";
+    result.columnType = "Expense";
+    result.sourceBank = formatSourceBank("HDFC Bank", alias, config);
     parsedSuccessfully = true;
   }
 
@@ -533,8 +563,7 @@ function shouldIgnoreEmail(subject, body, sender = "") {
     return true;
   }
 
-  // 2. Ignore adding money to Amazon Pay Wallet
-// 2. Ignore adding money to Amazon Pay Wallet / Balance
+  // 2. Ignore adding money to Amazon Pay Wallet / Balance
   if (
     s.includes("added to your amazon pay wallet") ||
     s.includes("added to your amazon pay balance") ||
@@ -545,7 +574,7 @@ function shouldIgnoreEmail(subject, body, sender = "") {
     return true;
   }
 
-  // 2b. Ignore "order received" / acknowledgment emails (not actual debit/charge confirmations)
+  // 2b. Ignore "order received" / acknowledgment emails
   if (
     b.includes("we've received your order") ||
     b.includes("we have received your order") ||
@@ -554,7 +583,8 @@ function shouldIgnoreEmail(subject, body, sender = "") {
   ) {
     return true;
   }
-  // 2c. Ignore SmartBuy flight/travel booking confirmations (actual debit comes from bank/card alert)
+
+  // 2c. Ignore SmartBuy flight/travel booking confirmations
   if (
     from.includes("donotreply@smartbuyoffers.com") ||
     from.includes("smartbuyoffers.com") ||
@@ -562,16 +592,16 @@ function shouldIgnoreEmail(subject, body, sender = "") {
   ) {
     return true;
   }
-  // 2d. Ignore Credit Card Statements (summary/billing docs, not live transactions)
+
+  // 2e. Ignore INDmoney app notifications
+  const bNorm = b.replace(/[’']/g, "'").replace(/\s+/g, " ");
   if (
-    s.includes("credit card statement") ||
-    s.includes("e-statement") ||
-    s.includes("statement for your") ||
-    b.includes("credit card statement") ||
-    b.includes("statement summary") ||
-    b.includes("total dues") ||
-    b.includes("minimum amount due") ||
-    b.includes("payment due date")
+    from.includes("indmoney") ||
+    from.includes("finzoom") ||
+    bNorm.includes("finzoom investment advisors") ||
+    bNorm.includes("refund reference number") ||
+    (bNorm.includes("processed the refund") && bNorm.includes("bbps")) ||
+    (s.includes("refund processed") && (bNorm.includes("indmoney") || bNorm.includes("finzoom")))
   ) {
     return true;
   }
@@ -581,12 +611,12 @@ function shouldIgnoreEmail(subject, body, sender = "") {
     return true;
   }
 
-  // 4. Ignore Amazon Voucher payments (already accounted for when voucher was bought)
+  // 4. Ignore Amazon Voucher payments
   if (
     s.includes("amazon vouchers") ||
     s.includes("amazon voucher") ||
     b.includes("thanks for using amazon vouchers") ||
-    b.includes("paid using") && b.includes("voucher") ||
+    (b.includes("paid using") && b.includes("voucher")) ||
     b.includes("amazon fresh voucher") ||
     b.includes("amazon pay voucher") ||
     b.includes("gift card")
@@ -598,13 +628,12 @@ function shouldIgnoreEmail(subject, body, sender = "") {
   if (
     s.includes("amazon pay wallet") ||
     b.includes("paid using amazon pay wallet") ||
-    b.includes("using amazon pay wallet") ||
-    b.includes("updated amazon pay balance")
+    b.includes("using amazon pay wallet")
   ) {
     return true;
   }
 
-  // 6. Ignore Standing Instruction / Mandate / Auto-Debit SETUP confirmations (Kotak / ICICI / SBI / NEFT SI)
+  // 6. Ignore Standing Instruction / Mandate / Auto-Debit SETUP confirmations
   const isMandateOrSi =
     b.includes("standing instruction") ||
     s.includes("standing instruction") ||
@@ -665,9 +694,7 @@ function shouldIgnoreEmail(subject, body, sender = "") {
     b.includes("% off") ||
     b.includes("special offer") ||
     b.includes("deal of the day") ||
-    b.includes("promo code") ||
-    b.includes("anthropic") ||
-    b.includes("nvidia")
+    b.includes("promo code")
   ) {
     return true;
   }
@@ -682,61 +709,12 @@ function shouldIgnoreEmail(subject, body, sender = "") {
     b.includes("rs.") || b.includes("rs ") || b.includes("inr") ||
     b.includes("₹") || b.includes("amount");
 
-  if (!hasTxnKeyword && !hasCurrency) {
+  const isKotakAlert = from.includes("kotak.bank.in") || s.includes("upi debit transaction");
+  if (!hasTxnKeyword && !hasCurrency && !isKotakAlert) {
     return true;
   }
 
   return false;
-}
-
-function processAndLogExpense(sheet, msg, data) {
-  let { amount, merchant, txnDate, paymentMode, columnType, sourceBank } = data;
-  let fullBody = (msg.getBody() || "").replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
-  let lowerBody = fullBody.toLowerCase();
-  
-  // 1. Centralized Bank Logic
-  if (["Unknown Bank", "Unknown", "General Bank"].includes(sourceBank)) {
-    if (lowerBody.includes("amazon pay")) sourceBank = "Amazon Pay eGift Card";
-    else if (lowerBody.includes("hdfc")) sourceBank = "HDFC Bank";
-    else if (lowerBody.includes("icici")) sourceBank = "ICICI Bank";
-    else if (lowerBody.includes("kotak")) sourceBank = "Kotak Bank";
-    else if (lowerBody.includes("sbi")) sourceBank = "SBI Bank";
-    else if (lowerBody.includes("axis")) sourceBank = "Axis Bank";
-    else sourceBank = "General Bank";
-
-    let details = extractBankDetails(fullBody);
-    if (details && !sourceBank.includes("Amazon Pay")) {
-      let typeLabel = (lowerBody.includes("credit card")) ? "Card " : "a/c ";
-      sourceBank += " (" + typeLabel + details + ")";
-    }
-  }
-
-  // 2. Formatting Date
-  let dateObj = txnDate ? parseMyDate(txnDate) : msg.getDate();
-
-  if (txnDate) {
-    const messageDate = msg.getDate();
-
-    // parseMyDate() currently returns only the date at 00:00:00.
-    // Use the Gmail message time as the time component.
-    dateObj.setHours(
-      messageDate.getHours(),
-      messageDate.getMinutes(),
-      messageDate.getSeconds(),
-      0
-    );
-  }
-
-  // 3. Categorization
-  let category = autoCategorize(merchant, msg.getSubject(), columnType, sourceBank, paymentMode);
-  if (category === "IGNORE") return false;
-
-  // 4. Traceable Logging
-  let combinedLog = msg.getSubject() + " | " + getReadableText(fullBody).substring(0, 100);
-  
-  // 5. Append
-  sheet.appendRow([dateObj, amount.replace(/,/g, ''), cleanText(merchant), paymentMode, category, columnType, sourceBank, combinedLog]);
-  return true;
 }
 
 function parseMyDate(dateStr) {
@@ -754,13 +732,15 @@ function parseMyDate(dateStr) {
     "jul", "aug", "sep", "oct", "nov", "dec"
   ];
 
-  // DD-MM-YYYY HH:mm:ss
+  // DD-MM-YYYY or DD-MM-YY HH:mm:ss
   let dateTimeMatch = cleaned.match(
-    /^(\d{2})-(\d{2})-(\d{4})(?:\s+(\d{2}):(\d{2}):(\d{2}))?$/
+    /^(\d{1,2})-(\d{1,2})-(\d{2,4})(?:\s+(\d{2}):(\d{2}):(\d{2}))?$/
   );
   if (dateTimeMatch) {
+    let yearNum = Number(dateTimeMatch[3]);
+    if (yearNum < 100) yearNum += 2000;
     return new Date(
-      Number(dateTimeMatch[3]),
+      yearNum,
       Number(dateTimeMatch[2]) - 1,
       Number(dateTimeMatch[1]),
       dateTimeMatch[4] ? Number(dateTimeMatch[4]) : 0,
@@ -769,7 +749,7 @@ function parseMyDate(dateStr) {
     );
   }
 
-  // DD Mon, YYYY [HH:mm:ss]  (e.g. "16 May, 2026 15:01:21")
+  // DD Mon, YYYY [HH:mm:ss]
   let dayMonYearMatch = cleaned.match(
     /^(\d{1,2})\s+([A-Za-z]{3,}),?\s+(\d{4})(?:\s+(\d{1,2}):(\d{2}):(\d{2}))?$/
   );
@@ -892,14 +872,6 @@ function buildRawEmailColumn(msg, maxLen = 800) {
   return singleLine.length > maxLen ? singleLine.slice(0, maxLen).trim() + "…" : singleLine;
 }
 
-function standardizeDate(dateStr) {
-  if (!dateStr) return null;
-  // This is a basic parser; you might need to expand it based on the exact formats in your emails
-  let d = new Date(dateStr);
-  if (isNaN(d.getTime())) return dateStr; // Return original if parsing fails
-  return Utilities.formatDate(d, Session.getScriptTimeZone(), "yyyy-MM-dd");
-}
-
 function extractBankDetails(text) {
   let match = text.match(
     /(?:account|a\/c|card|ending)\s*(?:no\.?\s*)?(?:number\s*)?(?:ending\s*)?\*{0,2}\s*[Xx\*]*\s*(\d{3,6})/i
@@ -917,50 +889,41 @@ function clearSheetDuplicates() {
   const ui = getUiSafe();
   const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName("Expenses");
   let data = sheet.getDataRange().getValues();
-  
+
   if (data.length <= 1) return;
 
-  let trackedKeys = {}; 
-  let rowsToDelete = []; 
+  let trackedKeys = {};
+  let rowsToDelete = [];
 
-  // First Pass: Scan all rows to handle Merges and Deletions
   for (let r = 1; r < data.length; r++) {
     let rowDate = data[r][0];
+    let formattedDate;
 
-  let formattedDate;
+    if (rowDate instanceof Date && !isNaN(rowDate.getTime())) {
+      formattedDate = Utilities.formatDate(
+        rowDate,
+        Session.getScriptTimeZone(),
+        "yyyy-MM-dd HH:mm:ss"
+      );
+    } else {
+      formattedDate = rowDate.toString().trim();
+    }
 
-  if (rowDate instanceof Date && !isNaN(rowDate.getTime())) {
-    formattedDate = Utilities.formatDate(
-      rowDate,
-      Session.getScriptTimeZone(),
-      "yyyy-MM-dd HH:mm:ss"
-    );
-  } else {
-    formattedDate = rowDate.toString().trim();
-  }
-
-  let rowAmount = Number(data[r][1]).toFixed(2);
-
-  let currentMerchant = data[r][2].toString().trim();
-  let currentCategory = data[r][4].toString().trim();
-
-  // Duplicate key = Date + Time + Amount
-  let coreKey = formattedDate + "_" + rowAmount;
+    let rowAmount = Number(data[r][1]).toFixed(2);
+    let currentMerchant = data[r][2].toString().trim();
+    let currentCategory = data[r][4].toString().trim();
+    let coreKey = formattedDate + "_" + rowAmount;
 
     if (trackedKeys[coreKey] !== undefined) {
       let baselineRowIndex = trackedKeys[coreKey];
-      
-      // Fetch Baseline values directly from the sheet arrays
       let baselineMerchant = sheet.getRange(baselineRowIndex, 3).getValue().toString().trim();
       let baselineCategory = sheet.getRange(baselineRowIndex, 5).getValue().toString().trim();
 
-      // Silent deletion shortcut if rows are 100% identical mirror copies
       if (baselineMerchant.toLowerCase() === currentMerchant.toLowerCase() && baselineCategory.toLowerCase() === currentCategory.toLowerCase()) {
         rowsToDelete.push(r + 1);
         continue;
       }
 
-      // --- STEP 1: WIZARD FOR MERGING ---
       if (baselineMerchant !== currentMerchant || baselineCategory !== currentCategory) {
         let mergeChoice = ui.alert(
           "Merge Matching Rows?",
@@ -979,19 +942,18 @@ function clearSheetDuplicates() {
             "• Click NO for Row B: \"" + currentCategory + "\"",
             ui.ButtonSet.YES_NO
           );
-          
+
           let finalCategory = (catChoice === ui.Button.YES) ? baselineCategory : currentCategory;
           let combinedMerchant = baselineMerchant + " / " + currentMerchant;
-          
+
           sheet.getRange(baselineRowIndex, 3).setValue(combinedMerchant);
           sheet.getRange(baselineRowIndex, 5).setValue(finalCategory);
-          
-          rowsToDelete.push(r + 1); // Delete Row B after blending its data up
-          continue; 
+
+          rowsToDelete.push(r + 1);
+          continue;
         }
       }
 
-      // --- STEP 2: WIZARD FOR ROW VERSION DELETION (If they decline merging) ---
       let deleteChoice = ui.alert(
         "Choose Row Version to REMOVE",
         "Amount: Rs. " + rowAmount + " | Date: " + formattedDate + "\n\n" +
@@ -1004,21 +966,19 @@ function clearSheetDuplicates() {
 
       if (deleteChoice === ui.Button.YES) {
         rowsToDelete.push(baselineRowIndex);
-        trackedKeys[coreKey] = r + 1; // Hand pointer tracking authority over to Row B
+        trackedKeys[coreKey] = r + 1;
       } else if (deleteChoice === ui.Button.NO) {
         rowsToDelete.push(r + 1);
       }
-      
     } else {
       trackedKeys[coreKey] = r + 1;
     }
   }
 
-  // Second Pass: Safe reverse-ordered row extraction exuecution
   if (rowsToDelete.length > 0) {
     rowsToDelete = rowsToDelete.filter((item, index) => rowsToDelete.indexOf(item) === index);
-    rowsToDelete.sort(function(a, b) { return b - a; });
-    
+    rowsToDelete.sort(function (a, b) { return b - a; });
+
     for (let d = 0; d < rowsToDelete.length; d++) {
       sheet.deleteRow(rowsToDelete[d]);
     }
@@ -1028,67 +988,50 @@ function clearSheetDuplicates() {
   }
 }
 
-function sortExpensesByDate() {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const sheet = ss.getSheetByName("Expenses");
-  
-  const lastRow = sheet.getLastRow();
-  if (lastRow <= 1) return; 
-
-  // Force the date column to be strictly YYYY-MM-DD
-  const dateRange = sheet.getRange(2, 1, lastRow - 1, 1);
-  dateRange.setNumberFormat("yyyy-mm-dd HH:mm:ss");
-
-  // Sort the data
-  const range = sheet.getRange(2, 1, lastRow - 1, sheet.getLastColumn());
-  range.sort({column: 1, ascending: true});
-}
-
 function getMappings() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const sheet = ss.getSheetByName("Mappings");
-  if (!sheet) return {}; // Return empty object if sheet doesn't exist
-  
+  if (!sheet) return {};
+
   const data = sheet.getDataRange().getValues();
   let mappings = {};
-  
-  // Start from 1 to skip header row
+
   for (let i = 1; i < data.length; i++) {
-    if (data[i][0]) { // Column A: Merchant
-      mappings[data[i][0].toString().toLowerCase()] = data[i][1]; // Column B: Category
+    if (data[i][0]) {
+      mappings[data[i][0].toString().toLowerCase()] = data[i][1];
     }
   }
   return mappings;
 }
 
-// 3. CATEGORIZATION ENGINE
 function autoCategorize(merchant, subject, columnType, sourceBank, paymentMode) {
   const mappings = getMappings();
+  const config = getConfigData();
   const m = (merchant || "").toLowerCase().trim();
   const s = (subject || "").toLowerCase().trim();
   const bank = (sourceBank || "").toLowerCase().trim();
   const pm = (paymentMode || "").toLowerCase().trim();
+  const alias = resolveAccountAlias(bank, config).toLowerCase();
 
-  // 1. Explicit Self Transfer rules (must win before bank/mapping defaults)
+  // 1. Explicit Self Transfer rules (personal names live in Mappings)
   if (
     m.includes("indmoney credit card repayment") ||
+    m.includes("indmoney3.payu") ||
+    m.includes("payu@axisbank") ||
     m.includes("amazon pay credit card bill payments") ||
     m.includes("cred club") ||
     m.includes("pz hdfc cc billpay") ||
     m.includes("amazon pay wallet load") ||
     m.includes("wallet load") ||
-    m.includes("atindra") ||
     s.includes("self transfer")
   ) {
     return "Self Transfer";
   }
 
-  // 2. Explicit Groceries rules (Amazon Fresh & KPN FF 2013 Attapur must run before generic Amazon/Shopping)
+  // 2. Explicit Groceries rules (store/location variants live in Mappings)
   if (
     m.includes("amazon fresh") ||
-    s.includes("amazon fresh") ||
-    m.includes("kpn ff 2013 attapur") ||
-    m.includes("kpn ff")
+    s.includes("amazon fresh")
   ) {
     return "Groceries";
   }
@@ -1098,16 +1041,21 @@ function autoCategorize(merchant, subject, columnType, sourceBank, paymentMode) 
     return "Investment";
   }
 
-  // 4. ICICI Prepaid Card -> strictly Groceries or Food only
-  if (pm === "prepaid card" || m.includes("prepaid card") || bank.includes("prepaid card") || bank.includes("0945")) {
+  // 3b. Kotak savings alias -> Entertainment
+  if (alias === "secondary_savings" || s.includes("kotak")) {
+    return "Entertainment";
+  }
+
+  // 4. Prepaid card -> strictly Groceries or Food only
+  if (pm === "prepaid card" || m.includes("prepaid card") || bank.includes("prepaid card") || alias === "prepaid_card") {
     const foodKeywords = ["zomato", "swiggy", "restaurant", "cafe", "coffee", "bakery", "food", "dine", "pizza", "burger", "kitchen", "eat", "meal"];
     if (foodKeywords.some(kw => m.includes(kw) || s.includes(kw))) {
       return "Food";
     }
     return "Groceries";
   }
-  
-// 5. Tier 1 Mappings Sheet override (substring first, then first-2-words match)
+
+  // 5. Tier 1 Mappings Sheet override (substring first, then first-2-words match)
   const normalizeWords = (str) =>
     (str || "")
       .toLowerCase()
@@ -1153,12 +1101,12 @@ function autoCategorize(merchant, subject, columnType, sourceBank, paymentMode) 
     return "Inward Income";
   }
 
-  // 7. Tier 2 Bank Account-Based Defaults
-  if (bank.includes("8910")) return "Misc";
-  if (bank.includes("3141")) return "Groceries";
-  if (bank.includes("xx2722")) return "Shopping";
-  if (bank.includes("xx094")) return "Food";
-  if (bank.includes("xx540")) return "Travel";
+  // 7. Tier 2 Account-Alias Defaults (configured in Config sheet)
+  if (alias === "misc_acct") return "Misc";
+  if (alias === "groceries_acct") return "Groceries";
+  if (alias === "secondary_savings") return "Entertainment";
+  if (alias === "prepaid_prefix") return "Food";
+  if (alias === "travel_acct") return "Travel";
 
   // 8. Tier 3 Functional Categories
   if (
@@ -1171,7 +1119,7 @@ function autoCategorize(merchant, subject, columnType, sourceBank, paymentMode) 
   if (
     m.includes("finzoom") || m.includes("investment") || s.includes("sip") ||
     m.includes("fund") || m.includes("nippon") || m.includes("zerodha") ||
-    m.includes("groww") || m.includes("payu") || m.includes("mutual fund")
+    m.includes("groww") || m.includes("mutual fund")
   ) {
     return "Investment";
   }
@@ -1180,9 +1128,7 @@ function autoCategorize(merchant, subject, columnType, sourceBank, paymentMode) 
     m.includes("jio") || m.includes("airtel") || m.includes("vi ") ||
     m.includes("electricity") || m.includes("cesc") || m.includes("wbseb") ||
     m.includes("broadband") || m.includes("recharge") || m.includes("southern power") ||
-    m.includes("telangana") || m.includes("smartpay") ||
-    m.includes("athkur srilatha") || m.includes("mukteshwari b") ||
-    m.includes("shiva sai residency")
+    m.includes("smartpay")
   ) {
     return "Utility";
   }
@@ -1223,25 +1169,36 @@ function autoCategorize(merchant, subject, columnType, sourceBank, paymentMode) 
   return "Misc";
 }
 
+function redactAccountNumbers(text) {
+  return String(text || "").replace(
+    /\b(?:a\/c|account|card|ending(?:\s+in)?|no\.?|number)\s*[:#-]?\s*[Xx\*]*\d{3,6}\b/gi,
+    "[REDACTED]"
+  );
+}
+
 function processAndLogExpense(sheet, msg, data) {
   let { amount, merchant, txnDate, paymentMode, columnType, sourceBank } = data;
   let fullBody = getReadableText(msg.getPlainBody() || msg.getBody() || "");
   let lowerBody = fullBody.toLowerCase();
+  const config = getConfigData();
 
-  // 1. Centralized Bank Logic
+  // 1. Centralized Bank Logic (alias-backed, no raw account/card suffixes)
   if (!sourceBank || ["Unknown Bank", "Unknown", "General Bank"].includes(sourceBank)) {
-    if (lowerBody.includes("amazon pay")) sourceBank = "Amazon Pay eGift Card";
-    else if (lowerBody.includes("hdfc")) sourceBank = "HDFC Bank";
-    else if (lowerBody.includes("icici")) sourceBank = "ICICI Bank";
-    else if (lowerBody.includes("kotak")) sourceBank = "Kotak Bank";
-    else if (lowerBody.includes("sbi")) sourceBank = "SBI Bank";
-    else if (lowerBody.includes("axis")) sourceBank = "Axis Bank";
-    else sourceBank = "General Bank";
+    let baseBank = "General Bank";
+    if (lowerBody.includes("amazon pay")) baseBank = "Amazon Pay eGift Card";
+    else if (lowerBody.includes("hdfc")) baseBank = "HDFC Bank";
+    else if (lowerBody.includes("icici")) baseBank = "ICICI Bank";
+    else if (lowerBody.includes("kotak")) baseBank = "Kotak Bank";
+    else if (lowerBody.includes("sbi")) baseBank = "SBI Bank";
+    else if (lowerBody.includes("axis")) baseBank = "Axis Bank";
 
-    let details = extractBankDetails(fullBody);
-    if (details && !sourceBank.includes("Amazon Pay") && !sourceBank.includes("(")) {
-      let typeLabel = (lowerBody.includes("credit card") || paymentMode === "Credit Card") ? "Card " : "a/c ";
-      sourceBank += " (" + typeLabel + details + ")";
+    const details = extractBankDetails(fullBody);
+    const alias = details ? resolveAccountAlias(details, config) : "";
+
+    if (alias && !baseBank.includes("Amazon Pay") && !baseBank.includes("(")) {
+      sourceBank = formatSourceBank(baseBank, alias, config);
+    } else {
+      sourceBank = baseBank;
     }
   }
 
@@ -1268,8 +1225,8 @@ function processAndLogExpense(sheet, msg, data) {
   let category = autoCategorize(merchant, msg.getSubject(), columnType, sourceBank, paymentMode);
   if (category === "IGNORE") return false;
 
-  // 4. Traceable Logging & Append
-  let combinedLog = buildRawEmailColumn(msg);
+  // 4. Traceable Logging & Append (redact raw account/card numbers from log column)
+  let combinedLog = redactAccountNumbers(buildRawEmailColumn(msg));
   const newRowIndex = sheet.getLastRow() + 1;
   sheet.appendRow([
     dateObj,
@@ -1352,8 +1309,7 @@ function syncMapping() {
   const mapLastRow = mapSheet.getLastRow();
   const existingRows = mapLastRow > 1 ? mapSheet.getRange(2, 1, mapLastRow - 1, 2).getValues() : [];
 
-  // Load existing Mappings into an ordered map (preserving manual rows)
-  const mappingEntries = []; // [{ key, category, rowIndex }]
+  const mappingEntries = [];
   const keyToIndex = new Map();
 
   for (let i = 0; i < existingRows.length; i++) {
@@ -1370,7 +1326,6 @@ function syncMapping() {
   let updatedCount = 0;
   let addedCount = 0;
 
-  // Scan Expenses (Col C = merchant, Col E = category)
   for (let i = 1; i < expData.length; i++) {
     const merchant = String(expData[i][2] || "").trim().toLowerCase();
     const category = String(expData[i][4] || "").trim();
@@ -1396,7 +1351,6 @@ function syncMapping() {
     const output = mappingEntries.map((e) => [e.key, e.category]);
     mapSheet.getRange(2, 1, output.length, 2).setValues(output);
 
-    // Clear any leftover trailing rows if Mappings shrank
     if (mapLastRow - 1 > output.length) {
       mapSheet
         .getRange(output.length + 2, 1, mapLastRow - 1 - output.length, 2)
@@ -1407,6 +1361,76 @@ function syncMapping() {
   const ui = getUiSafe();
   const summary = `Mappings synced: ${updatedCount} updated, ${addedCount} added.`;
   ui ? ui.alert(summary) : console.log(summary);
+}
+
+function getConfigData() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName("Config");
+  const accountByKey = {};
+  const accountByLastDigits = {};
+  const digitsByAlias = {};
+
+  if (!sheet) {
+    return { accountByKey, accountByLastDigits, digitsByAlias };
+  }
+
+  const rows = sheet.getDataRange().getValues();
+  for (let r = 1; r < rows.length; r++) {
+    const key = String(rows[r][0] || "").trim();
+    const alias = String(rows[r][1] || "").trim();
+    const lastDigits = String(rows[r][2] || "").replace(/\D/g, "").trim();
+
+    if (key && alias) {
+      accountByKey[key.toLowerCase()] = alias;
+    }
+    if (lastDigits && alias) {
+      accountByLastDigits[lastDigits] = alias;
+      digitsByAlias[alias.toLowerCase()] = lastDigits;
+    }
+  }
+
+  return { accountByKey, accountByLastDigits, digitsByAlias };
+}
+
+function resolveAccountAlias(rawOrDigits, config) {
+  const cfg = config || getConfigData();
+  const cleaned = String(rawOrDigits || "").trim();
+  if (!cleaned) return "";
+
+  const byKey = cfg.accountByKey[cleaned.toLowerCase()];
+  if (byKey) return byKey;
+
+  // Also resolve if rawOrDigits is already a known alias
+  if (cfg.digitsByAlias && cfg.digitsByAlias[cleaned.toLowerCase()]) {
+    return cleaned;
+  }
+
+  const digitsMatch = cleaned.match(/(\d{3,6})\s*$/);
+  const digits = digitsMatch ? digitsMatch[1] : cleaned.replace(/\D/g, "");
+  if (digits && cfg.accountByLastDigits[digits]) {
+    return cfg.accountByLastDigits[digits];
+  }
+
+  // Prefix fallback for short suffixes
+  for (const [k, alias] of Object.entries(cfg.accountByLastDigits)) {
+    if (digits && (k.startsWith(digits) || digits.startsWith(k))) {
+      return alias;
+    }
+  }
+
+  return "";
+}
+
+function formatSourceBank(baseBank, alias, config) {
+  const cleanBase = String(baseBank || "Bank").trim();
+  const cleanAlias = String(alias || "").trim();
+  if (!cleanAlias) return cleanBase;
+
+  const cfg = config || getConfigData();
+  const digits = cfg.digitsByAlias ? cfg.digitsByAlias[cleanAlias.toLowerCase()] : "";
+  const displayTag = digits || cleanAlias; // Shows LastDigits from Config col C; falls back to Alias if blank
+
+  return `${cleanBase} (${displayTag})`;
 }
 
 // 4. MENU
